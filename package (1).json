@@ -1,0 +1,12 @@
+{
+  "name": "ig-reel-reader",
+  "version": "1.0.0",
+  "description": "Headless reader for public Instagram posts/reels — returns caption, hashtags, thumbnail, screenshot.",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "playwright": "^1.47.0"
+  }
+}
