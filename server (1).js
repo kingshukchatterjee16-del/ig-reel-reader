@@ -29,6 +29,72 @@ function extractHashtags(text) {
   return [...new Set(m)];
 }
 
+// Close the "Never miss a post…" landing dialog using durable anchors only.
+// Strategy, in order: click the ✕ (svg[aria-label="Close"]) -> its clickable
+// ancestor -> Escape -> as a last resort, strip any overlay that sits on top of
+// <main>. Returns quietly whether or not a wall was present.
+async function dismissLoginWall(page) {
+  // 1) The ✕ button. The <svg aria-label="Close"> isn't itself clickable — its
+  //    role="button" ancestor is — so click the closest button ancestor.
+  const closeIcon = page.locator('svg[aria-label="Close"]').first();
+  try {
+    await closeIcon.waitFor({ state: 'visible', timeout: 6000 });
+    const btn = page.locator('[role="button"]:has(svg[aria-label="Close"])').first();
+    if (await btn.count()) {
+      await btn.click({ timeout: 3000 }).catch(() => closeIcon.click({ force: true, timeout: 3000 }));
+    } else {
+      await closeIcon.click({ force: true, timeout: 3000 }).catch(() => {});
+    }
+  } catch (_) { /* no wall, or it didn't appear in time — carry on */ }
+
+  // 2) Escape as a cheap secondary.
+  await page.keyboard.press('Escape').catch(() => {});
+
+  // 3) Wait for the dialog to actually detach; then release any scroll-lock.
+  await page.waitForFunction(() => {
+    // dialog is gone when the "Sign up for Instagram to stay in the loop." text is absent
+    return !Array.from(document.querySelectorAll('span'))
+      .some(s => /stay in the loop/i.test(s.textContent || ''));
+  }, { timeout: 4000 }).catch(() => {});
+
+  // 4) Last-resort scrub: remove fixed/absolute full-screen overlays covering <main>.
+  await page.evaluate(() => {
+    const kill = [];
+    document.querySelectorAll('body *').forEach(el => {
+      const cs = getComputedStyle(el);
+      if ((cs.position === 'fixed' || cs.position === 'absolute') &&
+          el.getBoundingClientRect().width  >= window.innerWidth  * 0.8 &&
+          el.getBoundingClientRect().height >= window.innerHeight * 0.6 &&
+          /stay in the loop|Sign up for Instagram/i.test(el.textContent || '')) {
+        kill.push(el);
+      }
+    });
+    kill.forEach(el => el.remove());
+    document.body.style.overflow = 'auto';
+  }).catch(() => {});
+}
+
+// Screenshot the currently-active carousel slide, waiting for the image to
+// actually decode so we never capture a blank/greyed frame.
+async function shootActiveSlide(page) {
+  let buf = null;
+  const target = page.locator(
+    'article img[srcset], article video, main img[srcset], main video'
+  ).first();
+  try {
+    await target.waitFor({ state: 'visible', timeout: 8000 });
+    await target.scrollIntoViewIfNeeded().catch(() => {});
+    await page.waitForFunction((el) => {
+      if (!el) return false;
+      if (el.tagName === 'VIDEO') return true;
+      return el.complete && el.naturalWidth > 0;
+    }, await target.elementHandle().catch(() => null), { timeout: 6000 }).catch(() => {});
+    buf = await target.screenshot({ type: 'png' }).catch(() => null);
+  } catch (_) { /* fall through */ }
+  if (!buf) buf = await page.screenshot({ type: 'png', fullPage: false }).catch(() => null);
+  return buf ? buf.toString('base64') : '';
+}
+
 async function readReel(url) {
   const b = await getBrowser();
   const context = await b.newContext({
@@ -51,12 +117,10 @@ async function readReel(url) {
     // --- 2) Full page: JSON-LD, og: meta, and the screenshot ---
     await page.goto(url, { waitUntil: 'networkidle', timeout: 45000 });
 
-    // Dismiss the wall by STABLE anchors only — role/aria, never hashed classes.
-    await page.keyboard.press('Escape').catch(() => {});
-    await page.evaluate(() => {
-      document.querySelectorAll('[role="dialog"]').forEach(d => d.remove());
-      document.body.style.overflow = 'auto';          // release scroll-lock
-    }).catch(() => {});
+    // Dismiss the wall by STABLE anchors only — aria-label / <title>, never hashed classes.
+    // The landing dialog has NO role="dialog"; its only durable anchor is the ✕ close
+    // button: <svg aria-label="Close"><title>Close</title>. Click that first.
+    await dismissLoginWall(page);
 
     // JSON-LD blocks (most durable source of caption/thumbnail/author)
     const ldBlocks = await page.$$eval('script[type="application/ld+json"]',
@@ -83,12 +147,9 @@ async function readReel(url) {
 
     result.hashtags = extractHashtags(result.caption);
 
-    // Screenshot the media element (crop tight); fall back to viewport shot.
-    let buf = null;
-    const target = await page.$('article video, article img[srcset], main video, main img[srcset]');
-    if (target) buf = await target.screenshot({ type: 'png' }).catch(() => null);
-    if (!buf) buf = await page.screenshot({ type: 'png', fullPage: false });
-    result.screenshot_base64 = buf ? buf.toString('base64') : '';
+    // One URL in -> one screenshot out. The sheet already tracks each carousel
+    // slide as its own ?img_index=N row, so the server never loops slides itself.
+    result.screenshot_base64 = await shootActiveSlide(page);
 
     return result;
   } finally {
